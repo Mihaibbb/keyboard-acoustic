@@ -1,4 +1,5 @@
 """Extragere MFCC + Δ + ΔΔ, rezumate prin medie și deviație standard."""
+import warnings
 import numpy as np
 import librosa
 from . import config as C
@@ -20,7 +21,13 @@ def _safe_delta(mfcc: np.ndarray):
     delta2 = librosa.feature.delta(mfcc, width=width, order=2)
     return delta, delta2
 
+def _check_sr(sr: int) -> None:
+    if sr != C.SR:
+        raise ValueError(f"rata de eșantionare {sr} Hz diferă de config.SR = {C.SR} Hz; "
+                         "ferestrele și features sunt calculate pentru config.SR")
+
 def extract_features(window: np.ndarray, sr: int = C.SR) -> np.ndarray:
+    _check_sr(sr)
     if window.size == 0:
         return np.zeros(FEAT_DIM, dtype=np.float32)
     # Normalizare per apăsare: sesiunile au niveluri diferite (gain microfon,
@@ -50,6 +57,7 @@ MEL_FRAMES = 1 + C.WINDOW_SAMPLES // C.HOP_LENGTH
 MEL_DIM = N_MELS * MEL_FRAMES
 
 def extract_mel_features(window: np.ndarray, sr: int = C.SR) -> np.ndarray:
+    _check_sr(sr)
     if window.size == 0:
         return np.zeros(MEL_DIM, dtype=np.float32)
     window = window.astype(np.float32)
@@ -68,9 +76,50 @@ def extract_mel_features_batch(windows: np.ndarray, sr: int = C.SR) -> np.ndarra
 
 FEATURE_KINDS = {"summary": extract_features_batch, "mel": extract_mel_features_batch}
 
+# Modelele vechi nu au signal_config_: avertismentul apare o singură dată pe proces.
+_LEGACY_WARNED = False
+
+def check_signal(model, windows: np.ndarray, truncation_ok: bool = False) -> None:
+    """Verifică că modelul (clasificator sau detector) a fost antrenat cu aceeași
+    configurație de semnal ca cea curentă (config.signal_signature()) și că
+    ferestrele au lungimea pentru care a fost antrenat. MFCC-rezumat dă același
+    număr de coloane pentru orice lungime, deci fără verificare un model de 80ms
+    ar rula pe ferestre de 25ms fără eroare, cu rezultate greșite."""
+    global _LEGACY_WARNED
+    current = C.signal_signature()
+    stored = getattr(model, "signal_config_", None)
+    if stored is None:
+        if not _LEGACY_WARNED:
+            _LEGACY_WARNED = True
+            warnings.warn("modelul nu are signal_config_ (antrenat înainte ca ea să fie "
+                          "salvată), deci configurația ferestrei nu poate fi verificată; "
+                          "reantrenează-l ca să dispară avertismentul", UserWarning,
+                          stacklevel=3)
+        expected = current["window_samples"]
+    else:
+        diff = [k for k in sorted(set(stored) | set(current))
+                if stored.get(k) != current.get(k)]
+        if diff:
+            detalii = ", ".join(f"{k}: model={stored.get(k)!r}, curent={current.get(k)!r}"
+                                for k in diff)
+            raise C.ArtifactMismatchError(
+                "modelul a fost antrenat cu altă configurație de semnal "
+                f"decât config.py ({detalii}); reantrenează modelul sau "
+                "readu config.py la valorile lui")
+        expected = stored["window_samples"]
+    if len(windows) and windows.shape[1] != expected:
+        msg = (f"ferestrele au {windows.shape[1]} eșantioane, modelul așteaptă "
+               f"{expected} (config.WINDOW_SAMPLES)")
+        if not truncation_ok:
+            raise C.ArtifactMismatchError(msg)
+        warnings.warn(msg + "; spectrograma mel le trunchiază/completează",
+                      UserWarning, stacklevel=3)
+
 def features_for(model, windows: np.ndarray, sr: int = C.SR) -> np.ndarray:
     """Features în formatul cu care a fost antrenat modelul (cele vechi: rezumat MFCC)."""
-    return FEATURE_KINDS[getattr(model, "feature_kind_", "summary")](windows, sr)
+    kind = getattr(model, "feature_kind_", "summary")
+    check_signal(model, windows, truncation_ok=(kind == "mel"))
+    return FEATURE_KINDS[kind](windows, sr)
 
 def predict_keys(model, feats: np.ndarray):
     """(taste, încredere). Eticheta vine din decizia SVM-ului; probabilitățile

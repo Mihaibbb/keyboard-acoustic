@@ -1,4 +1,6 @@
 """Antrenare SVM + StandardScaler, salvare și încărcare."""
+import json
+import warnings
 from pathlib import Path
 import joblib
 import numpy as np
@@ -11,11 +13,32 @@ from . import config as C
 def save_processed(path: Path, X: np.ndarray, y: np.ndarray) -> None:
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path / "windows.npz", X=X, y=y)
+    # Configurația ferestrelor, ca șir JSON (tablou 0-d, se citește fără pickle).
+    np.savez_compressed(path / "windows.npz", X=X, y=y,
+                        signal_config=np.array(json.dumps(C.signal_signature())))
 
 def load_processed(path: Path):
     data = np.load(Path(path) / "windows.npz")
-    return data["X"], data["y"]
+    X, y = data["X"], data["y"]
+    current = C.signal_signature()
+    if "signal_config" in data.files:
+        stored = json.loads(str(data["signal_config"]))
+        diff = [k for k in sorted(set(stored) | set(current))
+                if stored.get(k) != current.get(k)]
+        if diff:
+            detalii = ", ".join(f"{k}: fișier={stored.get(k)!r}, curent={current.get(k)!r}"
+                                for k in diff)
+            raise C.ArtifactMismatchError(
+                f"{Path(path) / 'windows.npz'} a fost făcut cu altă "
+                f"configurație de semnal decât config.py ({detalii}); "
+                "refă-l cu prepare sau readu config.py la valorile lui")
+    elif X.ndim == 2 and X.shape[1] != C.WINDOW_SAMPLES:
+        # windows.npz vechi (fără signal_config): trebuie să meargă în continuare.
+        warnings.warn(f"{Path(path) / 'windows.npz'}: ferestre de {X.shape[1]} "
+                      f"eșantioane, config.WINDOW_SAMPLES = {C.WINDOW_SAMPLES}; fișierul "
+                      "nu are signal_config, deci configurația nu poate fi verificată",
+                      UserWarning, stacklevel=2)
+    return X, y
 
 def split(X: np.ndarray, y: np.ndarray, test_size: float = 0.2):
     return train_test_split(X, y, test_size=test_size,
@@ -64,4 +87,5 @@ def train_model(X_feats: np.ndarray, y: np.ndarray, feature_kind: str = "summary
     ])
     model.fit(X_feats, y)
     model.feature_kind_ = feature_kind   # vezi features.features_for
+    model.signal_config_ = C.signal_signature()   # vezi features.check_signal
     return model

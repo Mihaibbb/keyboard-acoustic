@@ -14,11 +14,13 @@ def synth_click(freq: float = 1000.0, dur_ms: float = 80.0,
 
 def synth_session(path: Path, keys_with_times, freq_map=None,
                   sr: int = 44100, total_dur: float = 3.0,
-                  noise: float = 0.001) -> None:
+                  noise: float = 0.001, seed: int | None = 0) -> None:
     freq_map = freq_map or DEFAULT_FREQ
     audio = np.zeros(int(sr * total_dur), dtype=np.float32)
     for key, t_sec in keys_with_times:
-        click = synth_click(freq_map.get(key, 1000.0), sr=sr)
+        # Tastă necunoscută: ton propriu, determinist, între 3 și ~7.75 kHz.
+        freq = freq_map.get(key, 3000.0 + 97.0 * (sum(map(ord, key)) % 50))
+        click = synth_click(freq, sr=sr)
         start = int(t_sec * sr) - len(click) // 2
         if start < 0:
             start = 0
@@ -27,7 +29,8 @@ def synth_session(path: Path, keys_with_times, freq_map=None,
             audio = np.pad(audio, (0, end - len(audio)))
         audio[start:end] += click
     if noise > 0:
-        audio += noise * np.random.randn(len(audio)).astype(np.float32)
+        rng = np.random.default_rng(seed)   # seed=None: zgomot diferit la fiecare apel
+        audio += noise * rng.standard_normal(len(audio)).astype(np.float32)
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     sf.write(path / "audio.wav", audio, sr)

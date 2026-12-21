@@ -24,17 +24,20 @@ def rms_envelope(audio: np.ndarray, win: int = C.RMS_WIN,
 
 def detect_peaks(envelope: np.ndarray, k: float = C.PEAK_MAD_K,
                  min_dist: int = C.PEAK_MIN_DIST,
-                 hop: int = C.RMS_HOP) -> np.ndarray:
+                 hop: int = C.RMS_HOP, min_snr_db: float = 6.0) -> np.ndarray:
     """Vârfuri peste prag median + k·MAD.
 
     Pragul e robust (nu depinde de vârful maxim), deci un singur click
     foarte puternic / clipping nu face tastele mai slabe să dispară.
+    Podea: cel puțin min_snr_db peste mediană (anvelopa e amplitudine RMS,
+    6 dB = 2× mediana), altfel zgomotul singur sau liniștea din jurul unei
+    singure apăsări dau vârfuri fantomă.
     """
     if len(envelope) == 0:
         return np.array([], dtype=np.int64)
     med = float(np.median(envelope))
     mad = float(np.median(np.abs(envelope - med))) + 1e-6
-    thr = med + k * mad
+    thr = max(med + k * mad, med * 10 ** (min_snr_db / 20))
     dist_bins = max(1, min_dist // hop)
     peaks, _ = find_peaks(envelope, height=thr, distance=dist_bins)
     return peaks.astype(np.int64)
@@ -56,7 +59,21 @@ def extract_windows(audio: np.ndarray, sample_peaks: np.ndarray,
         out[i] = padded[start: start + window_samples].astype(np.float32)
     return out
 
+def _check_input(audio, sr: int) -> np.ndarray:
+    """Audio mono 1-D la C.SR: ferestrele, RMS și distanța minimă sunt fixe pentru C.SR."""
+    audio = np.asarray(audio)
+    if audio.ndim != 1:
+        raise ValueError(f"Se așteaptă audio mono 1-D, primit shape {audio.shape}.")
+    if sr != C.SR:
+        raise ValueError(f"Pipeline-ul e configurat pentru {C.SR} Hz, primit sr={sr}; "
+                         f"reeșantionează întâi (librosa.load(sr=C.SR)).")
+    return audio
+
 def segment_audio(audio: np.ndarray, sr: int = C.SR):
+    audio = _check_input(audio, sr)
+    if audio.size < C.RMS_WIN:   # prea scurt pentru filtru/anvelopă: niciun vârf
+        return (np.zeros((0, C.WINDOW_SAMPLES), np.float32), np.zeros(0, np.int64),
+                audio.astype(np.float64))
     filtered = bandpass(audio, sr=sr)
     env = rms_envelope(filtered)
     peak_idx = detect_peaks(env)

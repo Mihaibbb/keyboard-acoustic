@@ -14,6 +14,7 @@ import numpy as np
 from . import config as C
 from .decode import beam_decode
 from .features import features_for, predict_keys
+from .predict import PRESS_THRESHOLD
 from .prepare import estimate_offset, match_one_to_one, normalize_key
 from .segment import segment_audio
 from .text import final_chars, read_events
@@ -58,14 +59,18 @@ def _symbol(key: str) -> str:
 def _wrap(text: str, width: int):
     return [text[i: i + width] for i in range(0, len(text), width)] or [""]
 
+def _pct(v) -> str:
+    """Procent; NaN (nimic de comparat: sesiune mută, doar modificatori) → „—”."""
+    return "— (nimic de comparat)" if v != v else f"{v:.1%}"
+
 def _write_readable(path: Path, name: str, rows, real, oracle, key_acc,
                     acc_known, acc_blind, has_detector, width: int = 90):
     """Fișier text: textul din keylogger și textul dedus de model, unul sub altul."""
     out = [f"Sesiune: {name}",
-           f"Taste ghicite corect (pe apăsările găsite în audio): {key_acc:.1%}",
-           f"Litere corecte, model cu momentele apăsărilor cunoscute: {acc_known:.1%}",
+           f"Taste ghicite corect (pe apăsările găsite în audio): {_pct(key_acc)}",
+           f"Litere corecte, model cu momentele apăsărilor cunoscute: {_pct(acc_known)}",
            f"Litere corecte, model doar din audio "
-           f"({'cu' if has_detector else 'fără'} detector): {acc_blind:.1%}",
+           f"({'cu' if has_detector else 'fără'} detector): {_pct(acc_blind)}",
            "", "=" * width, "1. TEXTE (după aplicarea backspace-ului)", "=" * width]
     for r in rows:
         out += ["", f"--- linia {r[0]} ({r[1]}–{r[2]} s)", "",
@@ -86,22 +91,36 @@ def _write_readable(path: Path, name: str, rows, real, oracle, key_acc,
     path.write_text("\n".join(out) + "\n")
 
 def compare_session(model, session: Path, out_dir: Path, sr: int = C.SR,
-                    detector=None, threshold: float = 0.6, lm=None, lam: float = 0.6):
+                    detector=None, threshold: float = None, lm=None, lam: float = 0.6,
+                    lexicon=None):
+    if threshold is None:
+        # Decodarea cu lexicon își alege singură vârfurile: prag mult mai jos.
+        from .lexdecode import PRESS_THRESHOLD as LEX_THRESHOLD
+        threshold = LEX_THRESHOLD if lexicon is not None else PRESS_THRESHOLD
     session, out_dir = Path(session), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     audio, _ = librosa.load(session / "audio.wav", sr=sr, mono=True)
     windows, peaks, _ = segment_audio(audio, sr=sr)
     peak_t = peaks / sr
-    feats = features_for(model, windows, sr=sr)
-    pred, conf = predict_keys(model, feats)
     # Cu model de limbaj (lm): calea oarbă recombină tastele pe linie prin beam
     # search peste probabilitățile acustice (vezi src/decode.py).
-    proba = model.predict_proba(feats) if lm is not None else None
+    # Cu lexicon: decodare la nivel de cuvânt (vezi src/lexdecode.py), care poate
+    # și sări peste un vârf fals sau adăuga o apăsare ratată de segmentare.
+    if windows.shape[0] == 0:
+        # Niciun vârf în audio (microfon mut / defect): nimic de clasificat.
+        pred, conf = np.array([], dtype=str), np.zeros(0)
+        proba = np.zeros((0, len(model.classes_)))
+    else:
+        feats = features_for(model, windows, sr=sr)
+        pred, conf = predict_keys(model, feats)
+        proba = model.predict_proba(feats) if (lm is not None or lexicon is not None) else None
     classes = [str(c) for c in model.classes_]
     if detector is not None:
         from .detector import press_probability
-        is_press = press_probability(detector, windows, peak_t, sr=sr) >= threshold
+        press_p = press_probability(detector, windows, peak_t, sr=sr)
+        is_press = press_p >= threshold
     else:
+        press_p = None
         is_press = np.ones(len(peak_t), dtype=bool)
 
     events = read_events(session / "labels.csv")
@@ -134,7 +153,13 @@ def compare_session(model, session: Path, out_dir: Path, sr: int = C.SR,
         lo, hi = shifted[seg[0]] - 0.05, shifted[seg[-1]] + 0.05
         bidx = [j for j in range(len(peak_t))
                 if lo <= peak_t[j] <= hi and pred[j] != C.NONE_LABEL and is_press[j]]
-        if lm is not None and bidx:
+        if lexicon is not None and bidx:
+            from .lexdecode import lexicon_decode
+            blind_keys = lexicon_decode(
+                proba[bidx], classes, lexicon, charlm=lm,
+                press_prob=None if press_p is None else press_p[bidx],
+                force_labels=[pred[j] for j in bidx])
+        elif lm is not None and bidx:
             blind_keys = beam_decode(proba[bidx], classes, lm, lam=lam,
                                      force_labels=[pred[j] for j in bidx])
         else:
@@ -151,15 +176,18 @@ def compare_session(model, session: Path, out_dir: Path, sr: int = C.SR,
                     "char_acc_blind", "real_text", "pred_known_times", "pred_blind"])
         w.writerows(rows)
     n_chars, e_o, e_b, _ = totals
-    key_acc = float(np.mean([pred[p] == real[l] for l, p in by_label.items()
-                             if real[l] in known]))
+    vals = [pred[p] == real[l] for l, p in by_label.items() if real[l] in known]
+    key_acc = float(np.mean(vals)) if vals else float("nan")
+    # Fără niciun caracter de text în etichete: acuratețea nu e definită (nan, nu 0/0).
+    acc_known = float(1 - e_o / n_chars) if n_chars else float("nan")
+    acc_blind = float(1 - e_b / n_chars) if n_chars else float("nan")
     _write_readable(out_dir / "text_vs_model.txt", session.name, rows, real, oracle,
-                    key_acc, 1 - e_o / n_chars, 1 - e_b / n_chars,
+                    key_acc, acc_known, acc_blind,
                     detector is not None)
     return {
         "labels": len(real), "peaks": len(peak_t), "detected": len(by_label),
         "key_acc": key_acc,
-        "char_acc_known_times": 1 - e_o / n_chars,
-        "char_acc_blind": 1 - e_b / n_chars,
+        "char_acc_known_times": acc_known,
+        "char_acc_blind": acc_blind,
         "rows": rows,
     }

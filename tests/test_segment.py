@@ -1,9 +1,14 @@
 import numpy as np
+import pytest
 import soundfile as sf
 from src import config as C
+from src import segment2
 from src.segment import (bandpass, segment_audio, rms_envelope, detect_peaks,
                          extract_windows)
 from src.synth import synth_session, synth_click
+
+BOTH_SEGMENTERS = pytest.mark.parametrize(
+    "seg", [segment_audio, segment2.segment_audio], ids=["segment", "segment2"])
 
 def test_bandpass_shapes():
     audio = np.random.randn(44100).astype(np.float32)
@@ -55,3 +60,41 @@ def test_window_starts_before_peak():
     w = extract_windows(audio, np.array([C.SR // 2]))
     assert w.shape == (1, C.WINDOW_SAMPLES)
     assert np.argmax(w[0]) == C.PRE_PEAK_SAMPLES
+
+@BOTH_SEGMENTERS
+@pytest.mark.parametrize("n", [0, 1, 27, 100])
+def test_very_short_audio_gives_no_windows(seg, n):
+    # Sub ~28 eșantioane sosfiltfilt dă eroare de padlen; o sesiune goală nu
+    # trebuie să oprească prepare/detector pentru toate celelalte.
+    windows, peaks, _ = seg(np.full(n, 0.1, dtype=np.float32))
+    assert windows.shape == (0, C.WINDOW_SAMPLES)
+    assert len(peaks) == 0
+
+@BOTH_SEGMENTERS
+def test_stereo_audio_is_rejected(seg):
+    m = np.zeros(C.SR, dtype=np.float32)
+    with pytest.raises(ValueError, match="mono"):
+        seg(np.stack([m, m], 1))      # (N, 2)
+    with pytest.raises(ValueError, match="mono"):
+        seg(np.stack([m, m]))         # (2, N): înainte dădea 0 vârfuri, fără eroare
+
+@BOTH_SEGMENTERS
+def test_other_sample_rate_is_rejected(seg):
+    # Ferestrele, RMS și distanța minimă sunt fixe pentru C.SR.
+    with pytest.raises(ValueError, match=str(C.SR)):
+        seg(np.zeros(16000, dtype=np.float32), sr=16000)
+
+def test_segment_noise_only_has_no_peaks():
+    # Pragul median+k·MAD e pur relativ: fără podea, zgomotul alb dădea vârfuri.
+    a = (0.01 * np.random.default_rng(0).standard_normal(5 * C.SR)).astype(np.float32)
+    assert len(segment_audio(a)[1]) == 0
+
+def test_segment_one_keystroke_in_noise_is_one_peak():
+    rng = np.random.default_rng(0)
+    a = (1e-3 * rng.standard_normal(3 * C.SR)).astype(np.float32)
+    c = synth_click(1000.0, sr=C.SR)
+    s = int(0.5 * C.SR) - len(c) // 2
+    a[s:s + len(c)] += c
+    _, peaks, _ = segment_audio(a)
+    assert len(peaks) == 1, f"vârfuri fantomă la {np.round(peaks / C.SR, 3)} s"
+    assert abs(peaks[0] / C.SR - 0.5) < 0.03
