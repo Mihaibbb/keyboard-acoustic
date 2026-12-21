@@ -28,9 +28,11 @@ def main():
     subprocess.run([sys.executable, "-m", "src.cli", "prepare",
                     "--raw", str(raw), "--out", str(proc)], check=True, cwd=ROOT)
     subprocess.run([sys.executable, "-m", "src.cli", "train",
-                    "--data", str(proc), "--model", str(model)], check=True, cwd=ROOT)
+                    "--data", str(proc), "--model", str(model),
+                    "--min-samples", "5"], check=True, cwd=ROOT)
     subprocess.run([sys.executable, "-m", "src.cli", "evaluate",
-                    "--model", str(model), "--data", str(proc)], check=True, cwd=ROOT)
+                    "--model", str(model), "--data", str(proc),
+                    "--reports", str(ROOT / "demo_data" / "reports")], check=True, cwd=ROOT)
     subprocess.run([sys.executable, "examples/make_sample.py"], check=True, cwd=ROOT)
     subprocess.run([sys.executable, "-m", "src.cli", "predict",
                     "--model", str(model), "--audio", str(sample)],

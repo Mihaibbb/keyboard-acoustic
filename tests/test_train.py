@@ -1,7 +1,8 @@
 import numpy as np
+import pytest
 from sklearn.model_selection import train_test_split
 from src.train import save_processed, load_processed, train_model
-from src.features import extract_features_batch
+from src.features import extract_features_batch, FEAT_DIM
 from src import config as C
 
 def test_train_synthetic_two_classes(tmp_path):
@@ -38,3 +39,33 @@ def test_shift_windows_and_augmentation():
     assert np.array_equal(Xa[2:4], X)          # originalul rămâne în set
     Xn, yn = augment_time_shifts(X, y, shift=0)
     assert Xn is X and yn is y
+
+def test_train_model_stamps_signal_config():
+    rng = np.random.default_rng(0)
+    X = rng.normal(0, 1, (10, FEAT_DIM)).astype(np.float32)
+    y = np.array(["a", "b"] * 5)
+    model = train_model(X, y, probability=False)
+    assert model.signal_config_ == C.signal_signature()
+
+def test_processed_signal_config_roundtrip_and_mismatch(tmp_path):
+    import json
+    X = np.zeros((3, C.WINDOW_SAMPLES), dtype=np.float32)
+    y = np.array(["a", "b", "a"])
+    save_processed(tmp_path / "ok", X, y)
+    X2, y2 = load_processed(tmp_path / "ok")
+    assert np.array_equal(X, X2) and np.array_equal(y, y2)
+
+    # Ferestre făcute cu altă configurație (80ms): eroare, nu rezultate greșite.
+    other = dict(C.signal_signature(), window_samples=3528)
+    (tmp_path / "bad").mkdir()
+    np.savez_compressed(tmp_path / "bad" / "windows.npz", X=np.zeros((3, 3528)), y=y,
+                        signal_config=np.array(json.dumps(other)))
+    with pytest.raises(ValueError, match="window_samples"):
+        load_processed(tmp_path / "bad")
+
+    # windows.npz vechi (doar X, y) cu altă lungime: merge, dar avertizează.
+    (tmp_path / "legacy").mkdir()
+    np.savez_compressed(tmp_path / "legacy" / "windows.npz", X=np.zeros((3, 3528)), y=y)
+    with pytest.warns(UserWarning):
+        X3, _ = load_processed(tmp_path / "legacy")
+    assert X3.shape == (3, 3528)

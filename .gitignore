@@ -5,6 +5,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.ven/
 venv/
 data/
 models/

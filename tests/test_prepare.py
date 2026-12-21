@@ -1,5 +1,6 @@
 import csv
 import numpy as np
+import soundfile as sf
 from src import config as C
 from src.prepare import (estimate_offset, match_one_to_one, normalize_key,
                          prepare_sessions)
@@ -52,3 +53,15 @@ def test_prepare_corrects_label_lag_and_adds_none(tmp_path):
     _, y = load_processed(tmp_path / "proc2")
     assert [lab for lab in y if lab != C.NONE_LABEL] == list(keys)
     assert list(y).count(C.NONE_LABEL) == 1
+
+def test_prepare_survives_an_empty_session(tmp_path):
+    # O sesiune cu audio.wav gol (0 eșantioane) nu trebuie să oprească restul.
+    raw = tmp_path / "raw"
+    synth_session(raw / "s0", [("a", 0.3), ("s", 0.6), ("d", 0.9)], total_dur=1.2)
+    (raw / "s1").mkdir()
+    sf.write(raw / "s1" / "audio.wav", np.zeros(0, np.float32), C.SR)
+    (raw / "s1" / "labels.csv").write_text("timestamp_sec,key\n0.5000,a\n")
+    prepare_sessions(raw, tmp_path / "proc", verbose=False)
+    X, y = load_processed(tmp_path / "proc")
+    assert list(y) == ["a", "s", "d"]
+    assert X.shape == (3, C.WINDOW_SAMPLES)

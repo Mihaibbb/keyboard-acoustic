@@ -12,5 +12,5 @@ echo "=== [3/4] Demo end-to-end ==="
 python scripts/demo.py
 
 echo "=== [4/4] Confirmare fișiere rapoarte ==="
-ls -la reports/
+ls -la demo_data/reports/
 echo "OK – proiectul este verde."

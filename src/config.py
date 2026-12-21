@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_RAW = ROOT / "data" / "raw"
 DATA_PROCESSED = ROOT / "data" / "processed"
 MODELS = ROOT / "models"
+# Liste de frecvență „cuvânt număr” pentru decodarea cu lexicon (src/lexdecode.py).
+LEXICON = ROOT / "data" / "lexicon"
 REPORTS = ROOT / "reports"
 SEED = 42
 
@@ -45,3 +47,17 @@ AUG_SHIFT_SAMPLES = int(SR * AUG_SHIFT_MS / 1000)
 RMS_WIN = int(SR * RMS_WIN_MS / 1000)
 RMS_HOP = int(SR * RMS_HOP_MS / 1000)
 PEAK_MIN_DIST = int(SR * PEAK_MIN_DIST_MS / 1000)
+
+def signal_signature() -> dict:
+    """Configurația de semnal/fereastră cu care se fac ferestrele. Se salvează în
+    modele și în windows.npz; la încărcare se compară cu cea curentă, altfel un
+    model de 80ms ar rula pe ferestre de 25ms fără nicio eroare."""
+    return {"sr": SR, "window_samples": WINDOW_SAMPLES,
+            "pre_peak_samples": PRE_PEAK_SAMPLES, "lowcut": LOWCUT,
+            "highcut": HIGHCUT, "rms_win": RMS_WIN, "rms_hop": RMS_HOP,
+            "peak_min_dist": PEAK_MIN_DIST}
+
+class ArtifactMismatchError(ValueError):
+    """Model, detector sau windows.npz care nu se potrivește cu config.py / datele
+    (altă configurație de semnal, altă lungime de fereastră, detector cu o singură
+    clasă). cli îl afișează ca „Eroare: ...”, fără traceback."""

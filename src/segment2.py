@@ -16,8 +16,12 @@ median+egate·MAD. Asta elimină micile vârfuri de flux din liniște/zgomot fă
 atinge apăsările reale (care sunt mult mai puternice).
 
 API identic cu ``segment.py`` (``segment_audio`` → windows, sample_peaks,
-filtered), deci e un înlocuitor direct pentru ``prepare.py``, ``predict.py``,
-``compare.py``, ``detector.py``. Nu modifică ``segment.py`` sau ``config.py``.
+filtered), dar **nu** e un înlocuitor direct: vârfurile lui cad cu ~3 ms mai
+târziu (mediana pe date reale; IQR ~0-6 ms) și mai puțin constant decât centrul
+RMS din ``segment.py``. Clasificatorul și detectorul trebuie deci reantrenate
+pe ferestrele lui; cu modelele antrenate pe ``segment.py`` acuratețea scade cu
+4-10 puncte. Se declanșează și mai des pe zgomot și poate da dublu pe click-uri
+curate. Experimental. Nu modifică ``segment.py`` sau ``config.py``.
 
 Parametri acordați pe val_02 + session_06 (cazurile cu cea mai mare pondere de
 pauze <80 ms). Vezi scriptul de evaluare din scratchpad pentru tabelul complet.
@@ -30,7 +34,7 @@ from scipy.signal import find_peaks
 from . import config as C
 # Reutilizăm band-pass-ul și extragerea ferestrelor din detectorul original,
 # ca pre/post-procesarea să fie identică — diferă doar pasul de detectare.
-from .segment import bandpass, extract_windows
+from .segment import _check_input, bandpass, extract_windows
 
 # ---- Parametri acordabili -------------------------------------------------
 # Pas fin pentru anvelopa de onset: 256 eșantioane ≈ 5.8 ms la 44.1 kHz.
@@ -101,17 +105,23 @@ def detect_onset_samples(filtered: np.ndarray, sr: int = C.SR,
         keep = np.array([rms[a:b].max() >= rthr for a, b in zip(lo, hi)])
         peaks = peaks[keep]
 
-    # Frame de onset → eșantion. STFT centrat: frame t ≈ eșantion t·hop.
+    # Frame de onset → eșantion: frame t e centrat pe eșantionul t·hop, dar
+    # anvelopa de onset a librosa întârzie (fluxul compară cu cadre anterioare),
+    # deci vârful cade cu câțiva ms după vârful RMS din segment.py.
     return (peaks.astype(np.int64) * hop)
 
 
 def segment_audio(audio: np.ndarray, sr: int = C.SR):
-    """Înlocuitor direct pentru ``segment.segment_audio``.
+    """Aceeași interfață ca ``segment.segment_audio`` (vezi docstring-ul modulului).
 
     Returnează ``(windows, sample_peaks, filtered)`` cu aceeași semnificație:
     ferestre fixe în jurul fiecărui vârf detectat, pozițiile vârfurilor în
     eșantioane, și semnalul band-pass.
     """
+    audio = _check_input(audio, sr)
+    if audio.size < C.RMS_WIN:   # prea scurt pentru filtru: niciun vârf
+        return (np.zeros((0, C.WINDOW_SAMPLES), np.float32), np.zeros(0, np.int64),
+                audio.astype(np.float64))
     filtered = bandpass(audio, sr=sr)
     sample_peaks = detect_onset_samples(filtered, sr=sr)
     windows = extract_windows(filtered, sample_peaks)

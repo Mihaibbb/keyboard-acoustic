@@ -9,9 +9,7 @@ import csv
 import threading
 from pathlib import Path
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
-from pynput import keyboard
 from . import config as C
 from .text import write_final_text
 
@@ -68,6 +66,10 @@ def write_keyup_csv(path: Path, releases):
             w.writerow([f"{t_up:.4f}", k, f"{t_down:.4f}"])
 
 def record_session(out_dir: Path, duration: float, sr: int = C.SR):
+    # Importate aici: KeyTracker / write_keyup_csv (și testele lor) nu au nevoie
+    # de PortAudio sau de un display.
+    import sounddevice as sd
+    from pynput import keyboard
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     keys = KeyTracker()
@@ -103,14 +105,19 @@ def record_session(out_dir: Path, duration: float, sr: int = C.SR):
     stream = sd.InputStream(samplerate=sr, channels=1, dtype="float32",
                             callback=audio_cb)
     listener = keyboard.Listener(on_press=on_press, on_release=on_release)
-    listener.start()
-    stream.start()
+    interrupted = False
     try:
+        listener.start()
+        stream.start()
         stop.wait(timeout=duration)   # durata e maximul; Esc oprește mai devreme
+    except KeyboardInterrupt:         # Ctrl-C: salvăm ce s-a înregistrat
+        interrupted = True
     finally:
-        stream.stop()
-        stream.close()
-        listener.stop()
+        try:
+            stream.stop()
+            stream.close()
+        finally:
+            listener.stop()
 
     audio = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
     audio = audio[: int(duration * sr)]
@@ -130,4 +137,9 @@ def record_session(out_dir: Path, duration: float, sr: int = C.SR):
     peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
     if peak >= 0.99:
         print("Atenție: semnal clipped (vârf 1.0). Scade gain-ul microfonului.")
+    if len(audio) == 0:
+        print("Atenție: nu s-a înregistrat niciun eșantion audio "
+              "(verifică microfonul și permisiunile).")
+    if interrupted:
+        print("Oprit cu Ctrl-C; sesiunea a fost salvată.")
     return len(keys.presses), len(audio) / sr

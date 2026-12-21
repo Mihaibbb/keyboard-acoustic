@@ -12,6 +12,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 from . import config as C
+from .features import FEATURE_KINDS
 
 DEFAULT_PATH = C.MODELS / "ensemble_trio.joblib"
 
@@ -26,6 +27,14 @@ class EnsembleClassifier:
                         ("mlp", d["mlp"], weights[1]),
                         ("hgb", d["hgb"], weights[2])]
         self.classes_ = np.asarray(d["classes"]).astype(str)
+        # Tipul de features salvat de train_ensemble; "mel320" (ensemble_trio) e tot mel.
+        fk = str(d.get("feature_kind", "mel"))
+        fk = "mel" if fk.startswith("mel") else fk
+        if fk not in FEATURE_KINDS:
+            raise ValueError(f"feature_kind necunoscut {fk!r} în {path}")
+        self.feature_kind_ = fk
+        # Fișierele vechi nu au signal_config → features.check_signal avertizează.
+        self.signal_config_ = d.get("signal_config")
         self._idx = {nm: [list(np.asarray(m.classes_).astype(str)).index(c)
                           for c in self.classes_] for nm, m, _ in self.members}
 
@@ -61,7 +70,7 @@ def train_ensemble(X_feats: np.ndarray, y: np.ndarray, feature_kind: str = "mel"
     hgb.fit(X_feats, y)
     classes = np.asarray(sorted(set(y))).astype(str)
     return {"svm": svm, "mlp": mlp, "hgb": hgb, "classes": classes,
-            "feature_kind": feature_kind}
+            "feature_kind": feature_kind, "signal_config": C.signal_signature()}
 
 
 def load_ensemble(path=DEFAULT_PATH) -> EnsembleClassifier:

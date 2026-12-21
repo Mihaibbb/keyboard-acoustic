@@ -27,6 +27,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import config as C
+
 # Simbolul de început (boundary) folosit ca context înaintea primului caracter
 # și imediat după un enter (început de linie nouă).
 BOS = "\x02"
@@ -294,12 +296,16 @@ def beam_decode(
     order_desc = np.argsort(-probs, axis=1)
     cand_idx: List[List[int]] = []
     col = {c: i for i, c in enumerate(classes)}
+    none_i = col.get(C.NONE_LABEL)
     for i in range(n):
         cand = list(order_desc[i, :topk])
         if force_labels is not None:
             fi = col.get(str(force_labels[i]))
             if fi is not None and fi not in cand:
                 cand.append(fi)
+        # NONE_LABEL („nu e apăsare”) nu e o tastă: nu se emite niciodată.
+        cand = [c for c in cand if c != none_i] or \
+            [next(c for c in order_desc[i] if c != none_i)]
         cand_idx.append(cand)
 
     beam: List[_Hyp] = [_Hyp(0.0, None, None, None)]

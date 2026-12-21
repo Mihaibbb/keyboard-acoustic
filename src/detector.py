@@ -10,7 +10,7 @@ import librosa
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
 from . import config as C
-from .features import extract_features_batch
+from .features import check_signal, extract_features_batch
 from .prepare import _session_dirs, estimate_offset, match_one_to_one, read_labels
 from .segment import segment_audio
 
@@ -78,13 +78,26 @@ def train_detector(raw_dir: Path, sr: int = C.SR, verbose: bool = True):
     if not X:
         raise RuntimeError("Nicio sesiune cu audio.wav + labels.csv.")
     X, y = np.vstack(X), np.concatenate(y)
+    if np.unique(y).size < 2:
+        raise RuntimeError("detectorul are nevoie și de apăsări și de vârfuri "
+                           "non-apăsare (eliberări, zgomot); datele au doar clasele "
+                           f"{sorted(set(y.tolist()))}")
     model = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.08,
                                            random_state=C.SEED)
     model.fit(X, y)
+    model.signal_config_ = C.signal_signature()   # vezi features.check_signal
     return model, len(y)
 
 def press_probability(detector, windows: np.ndarray, peak_times: np.ndarray,
                       sr: int = C.SR, mfcc: np.ndarray = None) -> np.ndarray:
     if len(peak_times) == 0:
         return np.zeros(0)
-    return detector.predict_proba(detector_features(windows, peak_times, sr, mfcc))[:, 1]
+    # Coloana clasei 1 (apăsare), căutată după clasă. Un detector cu o singură
+    # clasă nu poate deosebi apăsările: predict_proba()[:, 1] ar fi ~0 peste tot.
+    classes = [int(c) for c in detector.classes_]
+    if sorted(classes) != [0, 1]:
+        raise C.ArtifactMismatchError("detector antrenat pe o singură clasă; "
+                                      "reantrenează pe înregistrări cu eliberări de taste")
+    col = classes.index(1)
+    check_signal(detector, windows, truncation_ok=False)
+    return detector.predict_proba(detector_features(windows, peak_times, sr, mfcc))[:, col]
