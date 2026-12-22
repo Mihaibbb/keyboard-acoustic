@@ -31,12 +31,14 @@ because they are genuinely different problems:
 
 | Metric | Baseline (SVM) | Ensemble + char-trigram decode | Ensemble + lexicon decode |
 |---|---|---|---|
-| Per-key accuracy | 87.8% | 90.0% | 90.0% (same classifier) |
-| Blind char accuracy | 79.4% | 81.0% | **89.5%** |
+| Per-key accuracy | 87.8% | 90.1% | 90.1% (same classifier) |
+| Blind char accuracy | 79.4% | 81.5% | **91.0%** |
 
 Numbers are a weighted average over three holdout sessions (`mix_01`, `val_01`, `val_02`).
-The lexicon decoder's weights were tuned on the training sessions only (out-of-fold), then
-run once on the holdout: 86.3% / 94.2% / 86.8% per session.
+The lexicon decoder's weights were tuned on the training sessions only (out-of-fold, with
+the first version of the ensemble) and are unchanged since: 88.3% / 94.6% / 88.9% per session.
+The first ensemble, trained without the spectral augmentation described under *Train*, scored
+90.0% per key and 81.0% / 89.5% blind.
 The binary press/non-press **detector** is what makes blind reconstruction viable at all:
 it keeps ~98% of real presses while dropping ~95% of release/noise peaks, so the classifier
 isn't labelling every door-click as a letter.
@@ -151,13 +153,22 @@ for an honest number, use a separate session via `evaluate --holdout` or `compar
 The current best classifier is the ensemble at `models/ensemble_trio.joblib`. `compare`,
 `predict`, and `evaluate` load it transparently (via `ensemble.load_any`), so it drops into
 the pipeline wherever a plain model would go. It has its own training script, which fits
-the three members on all windows of the processed folder (about 10 minutes on ~8400 windows):
+the three members on all windows of the processed folder (about 15 minutes on ~8400 windows):
 
 ```bash
 python scripts/train_ensemble.py --data data/processed --out models/ensemble_trio.joblib
 ```
 
 It refuses to replace an existing model unless `--overwrite` is given.
+
+Besides the ±2.5 ms shifts, the SVM and the MLP are trained on features with a random smooth
+gain curve over the mel bands (`--eq-db`, 4.3 dB RMS), and the MLP member is a vote of five
+networks (`--mlp-bag`). The average spectrum of a key press differs between recording sessions
+by 0.5–3.5 dB, smoothly in frequency (microphone position), and the curve teaches the models
+to tolerate that. With each training session held out in turn (sessions 06–09), per-key
+accuracy went from 82.2% to 84.6%; on the holdout sessions, which sound like the training
+ones, per-key accuracy is unchanged and the reconstructed text gained 1.5 points.
+`--eq-db 0 --mlp-bag 1` trains the first version.
 
 Models, detectors and `windows.npz` files record the signal settings of `config.py`
 (sample rate, window length, band-pass, envelope) and are refused once those settings change.
@@ -246,7 +257,7 @@ What it does differently from `--decode`:
   char-trigram model. Short out-of-lexicon tokens close to a frequent word can still be
   rewritten into it, or lose or gain a letter, more so without `--detector`.
 
-It also works without `--detector` (85.5% blind on the holdout, against 40.7% for `--decode`
+It also works without `--detector` (85.9% blind on the holdout, against 40.4% for `--decode`
 without a detector), since it decides by itself which peaks are presses.
 
 ### 7. Compare: real text vs text reconstructed from audio

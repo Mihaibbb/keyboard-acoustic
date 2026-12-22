@@ -69,3 +69,39 @@ def test_processed_signal_config_roundtrip_and_mismatch(tmp_path):
     with pytest.warns(UserWarning):
         X3, _ = load_processed(tmp_path / "legacy")
     assert X3.shape == (3, 3528)
+
+
+def _mel_feats(n=400, seed=0):
+    from src.features import extract_mel_features_batch
+    rng = np.random.default_rng(seed)
+    return extract_mel_features_batch(rng.normal(0, 0.1, (n, C.WINDOW_SAMPLES)).astype(np.float32))
+
+
+def test_augment_mel_eq_adds_a_smooth_gain_curve_per_example():
+    from src.train import augment_mel_eq
+    from src.features import N_MELS, MEL_DIM
+    F = _mel_feats()
+    G = augment_mel_eq(F, rms_db=4.0, seed=1)
+    assert G.shape == F.shape == (400, MEL_DIM) and G.dtype == np.float32
+    # Aceeași normalizare ca features-urile reale: maxim 0 dB, podea -80 dB.
+    assert np.allclose(G.max(axis=1), 0.0) and G.min() >= -80.0
+    # Curba e aceeași pe toate cadrele unui exemplu și diferă între exemple.
+    d = (G - F).reshape(len(F), N_MELS, -1)
+    d = d - d.mean(axis=1, keepdims=True)        # renormalizarea la maxim mută tot cu o constantă
+    assert np.allclose(d, d[:, :, :1], atol=1e-3)
+    curves = d[:, :, 0]
+    assert not np.allclose(curves[0], curves[1], atol=0.5)
+    # ... e netedă (benzile vecine diferă puțin) și are amplitudinea cerută.
+    assert np.abs(np.diff(curves, axis=1)).max() < 2.0
+    assert 3.4 < np.sqrt((curves ** 2).mean()) < 4.6
+
+
+def test_augment_mel_eq_is_reproducible_and_can_be_turned_off():
+    from src.train import augment_mel_eq
+    F = _mel_feats(20)
+    assert np.array_equal(augment_mel_eq(F, seed=3), augment_mel_eq(F, seed=3))
+    assert not np.array_equal(augment_mel_eq(F, seed=3), augment_mel_eq(F, seed=4))
+    assert augment_mel_eq(F, rms_db=0) is F
+    assert len(augment_mel_eq(F[:0])) == 0
+    with pytest.raises(ValueError):              # rezumat MFCC (120 coloane), nu log-mel
+        augment_mel_eq(np.zeros((3, 120), np.float32))
