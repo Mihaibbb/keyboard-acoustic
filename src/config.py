@@ -19,6 +19,10 @@ PRE_PEAK_MS = 10.0
 # Poziția vârfului are o imprecizie de câțiva ms (pasul anvelopei e 5ms), iar
 # spectrograma întreagă e sensibilă la ea; modelul învață să o tolereze.
 AUG_SHIFT_MS = 2.5
+# A doua augmentare, pe features log-mel: o curbă netedă aleatoare de câștig peste
+# benzile mel, de atâția dB RMS. Profilul spectral mediu diferă de la o sesiune la
+# alta (altă poziție a microfonului) cu 0.5-3.5 dB; vezi train.augment_mel_eq.
+AUG_EQ_DB = 4.3
 N_MFCC = 20
 N_FFT = 1024
 HOP_LENGTH = 256

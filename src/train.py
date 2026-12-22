@@ -9,6 +9,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from . import config as C
+from .features import N_MELS
 
 def save_processed(path: Path, X: np.ndarray, y: np.ndarray) -> None:
     path = Path(path)
@@ -70,6 +71,35 @@ def augment_time_shifts(X: np.ndarray, y: np.ndarray,
         return X, y
     return (np.concatenate([shift_windows(X, -shift), X, shift_windows(X, shift)]),
             np.tile(y, 3))
+
+# Ponderile celor 4 cosinusuri din curba de câștig: mai ales înclinare lentă în frecvență.
+_EQ_WEIGHTS = np.array([1.5, 1.0, 0.7, 0.5])
+
+def augment_mel_eq(feats: np.ndarray, rms_db: float = C.AUG_EQ_DB,
+                   seed: int = C.SEED) -> np.ndarray:
+    """Augmentare pe features log-mel (features.extract_mel_features): fiecare
+    exemplu primește o curbă netedă aleatoare de câștig peste benzile mel, aceeași
+    pe toate cadrele, de rms_db dB RMS. Imită altă poziție a microfonului: între
+    sesiuni profilul spectral mediu diferă neted în frecvență, iar un model
+    antrenat fără asta pierde câteva puncte pe o sesiune nouă.
+
+    Înlocuiește exemplele (același număr de rânduri), deci nu lungește antrenarea.
+    Doar pentru antrenare. rms_db <= 0: întoarce feats neschimbat."""
+    if rms_db <= 0 or len(feats) == 0:
+        return feats
+    n = len(feats)
+    if feats.ndim != 2 or feats.shape[1] % N_MELS:
+        raise ValueError(f"se așteaptă features log-mel (multiplu de {N_MELS} coloane), "
+                         f"primit shape {feats.shape}")
+    b = np.arange(N_MELS)
+    basis = np.stack([np.cos(np.pi * j * b / (N_MELS - 1)) for j in range(1, 5)], axis=1)
+    sigma = _EQ_WEIGHTS * rms_db / np.sqrt(((basis * _EQ_WEIGHTS) ** 2).sum(axis=1).mean())
+    rng = np.random.default_rng(seed)
+    curves = (rng.standard_normal((n, 4)) * sigma) @ basis.T        # (n, N_MELS)
+    mel = feats.reshape(n, N_MELS, -1) + curves[:, :, None]
+    # Aceeași normalizare ca extract_mel_features: maximul la 0 dB, podeaua la -80 dB.
+    mel = mel - mel.max(axis=(1, 2), keepdims=True)
+    return np.maximum(mel, -80.0).reshape(n, -1).astype(np.float32)
 
 def train_model(X_feats: np.ndarray, y: np.ndarray, feature_kind: str = "summary",
                 probability: bool = True):
