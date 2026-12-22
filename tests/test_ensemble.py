@@ -87,3 +87,54 @@ def test_ensemble_feature_kind_aliases(ensemble_file, tmp_path):
     joblib.dump(d, tmp_path / "bad.joblib")
     with pytest.raises(ValueError):
         load_any(tmp_path / "bad.joblib")
+
+
+def _train_ensemble_script():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "scripts" / "train_ensemble.py"
+    spec = importlib.util.spec_from_file_location("train_ensemble_script", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_train_ensemble_script_trains_from_processed_folder(tmp_path, capsys):
+    # scripts/train_ensemble.py: rețeta lui ensemble_trio, de la windows.npz la model.
+    from src.ensemble import load_any
+    from src.features import features_for, predict_keys
+    from src.train import save_processed
+    X, y = _mel_xy()
+    Xr = np.vstack([X, X[:3]])                       # o clasă rară, sub --min-samples
+    yr = np.concatenate([y, ["rar"] * 3])
+    save_processed(tmp_path / "proc", Xr, yr)
+    out = tmp_path / "models" / "ens.joblib"
+    script = _train_ensemble_script()
+    script.main(["--data", str(tmp_path / "proc"), "--out", str(out), "--min-samples", "5"])
+    assert f"{3 * len(X)} exemple" in capsys.readouterr().out     # augmentat ×3, fără „rar”
+    m = load_any(out)
+    assert sorted(m.classes_) == ["a", "b", "c"]
+    assert m.signal_config_ == C.signal_signature()
+    keys, _ = predict_keys(m, features_for(m, X))
+    assert (keys == y).mean() >= 0.9
+
+    # Un model existent nu se rescrie fără --overwrite (antrenarea reală durează minute).
+    before = out.read_bytes()
+    with pytest.raises(SystemExit) as e:
+        script.main(["--data", str(tmp_path / "proc"), "--out", str(out)])
+    assert e.value.code == 1 and out.read_bytes() == before
+    assert "--overwrite" in capsys.readouterr().err
+
+
+def test_train_ensemble_script_clean_errors(tmp_path, capsys):
+    from src.train import save_processed
+    script = _train_ensemble_script()
+    with pytest.raises(SystemExit) as e:             # folder fără windows.npz
+        script.main(["--data", str(tmp_path), "--out", str(tmp_path / "e.joblib")])
+    assert e.value.code == 1 and "windows.npz" in capsys.readouterr().err
+    X, y = _mel_xy(8)
+    save_processed(tmp_path / "proc", X[:8], y[:8])  # o singură clasă
+    with pytest.raises(SystemExit) as e:
+        script.main(["--data", str(tmp_path / "proc"), "--out", str(tmp_path / "e.joblib"),
+                     "--min-samples", "2"])
+    assert e.value.code == 1 and not (tmp_path / "e.joblib").exists()

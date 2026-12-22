@@ -150,7 +150,14 @@ for an honest number, use a separate session via `evaluate --holdout` or `compar
 
 The current best classifier is the ensemble at `models/ensemble_trio.joblib`. `compare`,
 `predict`, and `evaluate` load it transparently (via `ensemble.load_any`), so it drops into
-the pipeline wherever a plain model would go.
+the pipeline wherever a plain model would go. It has its own training script, which fits
+the three members on all windows of the processed folder (about 10 minutes on ~8400 windows):
+
+```bash
+python scripts/train_ensemble.py --data data/processed --out models/ensemble_trio.joblib
+```
+
+It refuses to replace an existing model unless `--overwrite` is given.
 
 Models, detectors and `windows.npz` files record the signal settings of `config.py`
 (sample rate, window length, band-pass, envelope) and are refused once those settings change.
