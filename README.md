@@ -274,6 +274,70 @@ Prints per-session per-key, known-times, and blind accuracy.
 
 ---
 
+## Unknown keyboard: unsupervised decoding (experimental)
+
+Everything above needs labelled presses from the keyboard it listens to. `src/unsup.py`
+tries the other way: text from a recording alone, with no labels and no trained model,
+using only the word lists in `data/lexicon/`.
+
+```bash
+python scripts/unsupervised_decode.py --audio data/holdout/val_01/audio.wav
+python scripts/unsupervised_decode.py --audio rec.wav --labels labels.csv   # also scores it
+```
+
+How it works:
+
+1. **Similarity.** Peaks are compared by the cross-correlation of their low-band waveforms
+   (best lag within 4 ms). This keeps the phase, which log-mel features drop: a peak's
+   nearest neighbour is the same key about 80% of the time on this keyboard, against about
+   60% with log-mel.
+2. **Presses.** Peaks are clustered on that similarity, clusters are ranked by how much
+   louder their peaks are than the peaks around them, and the quiet tail (releases, noise)
+   is cut at the point where the word-length structure of the stream makes its largest jump.
+3. **Space.** An HMM that knows only how long words are learns which clusters are the
+   space bar.
+4. **Letters.** EM over the lexicon learns which cluster is which letter: what stands
+   between two spaces must be a word of that length.
+5. **Refinement.** Each peak takes the votes of its nearest neighbours, and a word-level
+   forward-backward (spaces inferred again each round) corrects them. The language is the
+   lexicon that explains the recording best.
+
+Measured with the labels hidden (they only score the output), audio in, text out:
+
+| recording | length | what was typed | characters right | keys right |
+|---|---|---|---|---|
+| val_01 | 3 min | common English words | 72.6% | 78.3% |
+| session_09 | 5 min | Romanian sentences, names, some key drills | 55.2% | 63.1% |
+| session_08 | 5 min | Romanian pangrams and rare-letter words | 43.2% | 51.1% |
+| val_02 | 3 min | Romanian words, then English words | 33.2% | 37.0% |
+| session_07 | 6 min | pangrams and random letter groups | 21.9% | 27.9% |
+| session_06 | 5 min | fast Romanian sentences | 13.9% | 22.8% |
+| mix_01 | 1.5 min | too short | 24.0% | 5.9% |
+
+"Keys right" is over the presses it found. A text that is plain wrong still scores 20-25%
+of characters, because spaces and frequent letters line up by chance, so only the first
+three rows count as working. The trained path gets 91.0% on the three holdout recordings.
+
+On five other keyboards (the first five typists tried from the public SKAID set, about
+five minutes of an English e-mail each), given where the presses are but not which keys
+they are, steps 3-5 name 75-90% of the keys (82% on average; 88% of the letters and
+spaces), and the text reads. From the audio alone it does much worse there: the default
+segmenter finds only 55-75% of the presses in those recordings (about 25% of characters
+right on the two tried), and with `segment2` one recording reached 63%. What holds it back on
+another keyboard is finding the presses, not naming them.
+
+What it needs and what it does not do:
+
+- Several minutes of ordinary text in a language that has a list in `data/lexicon/`.
+  Random strings, passwords and key drills give it nothing to hold on to.
+- Nearly every press found: a missed press or a stray peak spoils the word it falls in.
+  Step 2 is a heuristic and the weakest part; when it lets non-press peaks through, the
+  text is wrong while the printed likelihood gain can still look fair (0.2). A gain near 0
+  does mean nothing was found.
+- Backspace, shift, digits and punctuation are not modelled.
+- It takes 3-13 minutes per recording on a laptop.
+
+
 ## Tests
 
 ```bash
@@ -292,6 +356,7 @@ src/
   ensemble.py    soft-vote SVM + MLP + HistGradientBoosting
   decode.py      char-trigram LM + beam-search shallow fusion
   lexdecode.py   word lexicon + beam search with peak skipping / press insertion
+  unsup.py       unsupervised decoding for an unknown keyboard (experimental)
   predict.py     inference on a new .wav
   compare.py     real text vs audio-reconstructed text
   train.py / evaluate.py / prepare.py / cli.py
@@ -307,8 +372,9 @@ specific to one keyboard/user.
 
 ## Limitations
 
-- Adapts to a **single keyboard / user**. Accuracy collapses on a different keyboard without
-  that keyboard's data.
+- The trained path adapts to a **single keyboard / user**. Accuracy collapses on a different
+  keyboard without that keyboard's data. The unsupervised path (above) needs no such data but
+  is experimental and far less accurate.
 - Needs roughly **~20 samples per key** for good accuracy. Rare keys with 1–3 samples are
   effectively never recognised.
 - Current alphabet covers **~30 classes** (a–z + space / backspace / enter / shift). **Digits
