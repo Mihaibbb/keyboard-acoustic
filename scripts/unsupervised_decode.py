@@ -10,6 +10,10 @@ shift, cifre sau punctuație. Durează câteva minute pe o înregistrare de 3-10
 
 „Câștig pe tastă” e cât de bine explică lexiconul înregistrarea: aproape de 0 înseamnă
 că nu s-a găsit nicio structură și textul e, cel mai probabil, greșit.
+
+Dacă există models/press_detector.joblib (scripts/train_press_detector.py), apăsările
+sunt căutate în două feluri, cu euristica și cu detectorul antrenat pe alte tastaturi,
+și rămâne decodarea cu câștig mai mare; durează dublu. --presses alege un singur fel.
 """
 import argparse
 import sys
@@ -31,7 +35,16 @@ def build_parser():
                         "în decodare")
     p.add_argument("--clusters", type=int, default=40,
                    help="câte grupuri de sunete se caută printre apăsări (implicit 40)")
-    p.add_argument("--seed", type=int, default=C.SEED)
+    p.add_argument("--detector", default=None,
+                   help="detector de apăsări antrenat pe alte tastaturi "
+                        "(scripts/train_press_detector.py); implicit "
+                        "models/press_detector.joblib, dacă există")
+    p.add_argument("--presses", choices=("auto", "heuristic", "detector"), default="auto",
+                   help="cum se găsesc apăsările: euristica din unsup.split_presses, "
+                        "detectorul, sau auto = ambele dacă există un detector, păstrând "
+                        "decodarea cu câștig mai mare (durează dublu)")
+    p.add_argument("--seed", type=int, default=0,
+                   help="implicit 0, sămânța cu care sunt măsurate cifrele din README")
     return p
 
 
@@ -67,17 +80,34 @@ def main(argv=None):
         print(f"Eroare: {args.labels} nu există.", file=sys.stderr)
         sys.exit(1)
 
+    detector = None
+    if args.presses != "heuristic":
+        det_path = Path(args.detector) if args.detector else C.MODELS / "press_detector.joblib"
+        if det_path.exists():
+            from src import pressdet
+            try:
+                detector = pressdet.load(det_path)
+            except C.ArtifactMismatchError as e:
+                print(f"Eroare: {e}", file=sys.stderr)
+                sys.exit(1)
+        elif args.detector or args.presses == "detector":
+            print(f"Eroare: {det_path} nu există; antrenează detectorul cu "
+                  "scripts/train_press_detector.py.", file=sys.stderr)
+            sys.exit(1)
+
     audio, _ = librosa.load(audio_path, sr=C.SR, mono=True)
     start = time.time()
     try:
         res = decode_recording(audio, lexicon_files=files, n_clusters=args.clusters,
-                               seed=args.seed, log=print)
-    except ValueError as e:
+                               seed=args.seed, press_detector=detector,
+                               press_finder=args.presses, log=print)
+    except (ValueError, C.ArtifactMismatchError) as e:
         print(f"Eroare: {e}", file=sys.stderr)
         sys.exit(1)
-    print(f"\nVârfuri: {len(res.peaks)}, luate ca apăsări: {int(res.is_press.sum())} | "
-          f"lexicon: {res.language} | câștig pe tastă: {res.gain_per_key:.3f} | "
-          f"{time.time() - start:.0f}s")
+    finder = {"heuristic": "euristică", "detector": "detector"}[res.press_finder]
+    print(f"\nVârfuri: {len(res.peaks)}, luate ca apăsări: {int(res.is_press.sum())} "
+          f"({finder}) | lexicon: {res.language} | câștig pe tastă: "
+          f"{res.gain_per_key:.3f} | {time.time() - start:.0f}s")
     for note in res.notes:
         print(f"Atenție: {note}")
     print("\nText:\n" + res.text)
