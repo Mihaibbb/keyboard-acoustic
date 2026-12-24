@@ -277,12 +277,14 @@ Prints per-session per-key, known-times, and blind accuracy.
 ## Unknown keyboard: unsupervised decoding (experimental)
 
 Everything above needs labelled presses from the keyboard it listens to. `src/unsup.py`
-tries the other way: text from a recording alone, with no labels and no trained model,
-using only the word lists in `data/lexicon/`.
+tries the other way: text from a recording alone, with no labels and no model of that
+keyboard. It uses the word lists in `data/lexicon/` and, if one has been trained, a press
+detector that learned on other people's keyboards.
 
 ```bash
 python scripts/unsupervised_decode.py --audio data/holdout/val_01/audio.wav
 python scripts/unsupervised_decode.py --audio rec.wav --labels labels.csv   # also scores it
+python scripts/train_press_detector.py --skaid data/external/skaid         # optional, see below
 ```
 
 How it works:
@@ -291,9 +293,12 @@ How it works:
    (best lag within 4 ms). This keeps the phase, which log-mel features drop: a peak's
    nearest neighbour is the same key about 80% of the time on this keyboard, against about
    60% with log-mel.
-2. **Presses.** Peaks are clustered on that similarity, clusters are ranked by how much
-   louder their peaks are than the peaks around them, and the quiet tail (releases, noise)
-   is cut at the point where the word-length structure of the stream makes its largest jump.
+2. **Presses.** Two ways, because neither wins everywhere. The heuristic clusters the peaks
+   on that similarity, ranks the clusters by how much louder their peaks are than the peaks
+   around them, and cuts the quiet tail (releases, noise) where the word-length structure
+   of the stream makes its largest jump. The detector (next section) is used when
+   `models/press_detector.joblib` exists; the recording is then decoded both ways and the
+   text the lexicon explains better is kept (higher likelihood gain per key).
 3. **Space.** An HMM that knows only how long words are learns which clusters are the
    space bar.
 4. **Letters.** EM over the lexicon learns which cluster is which letter: what stands
@@ -302,7 +307,8 @@ How it works:
    forward-backward (spaces inferred again each round) corrects them. The language is the
    lexicon that explains the recording best.
 
-Measured with the labels hidden (they only score the output), audio in, text out:
+Measured with the labels hidden (they only score the output), audio in, text out. First
+the keyboard this project was built on, with the heuristic:
 
 | recording | length | what was typed | characters right | keys right |
 |---|---|---|---|---|
@@ -317,25 +323,83 @@ Measured with the labels hidden (they only score the output), audio in, text out
 "Keys right" is over the presses it found. A text that is plain wrong still scores 20-25%
 of characters, because spaces and frequent letters line up by chance, so only the first
 three rows count as working. The trained path gets 91.0% on the three holdout recordings.
+The detector does worse than the heuristic on this keyboard: 54.0% on val_01, 32.8% on
+session_09, 17.5% on session_08. The gain keeps the heuristic on six of the seven
+recordings. On mix_01, where both texts are wrong, the two gains are close and which one
+is kept changes with the random seed.
 
-On five other keyboards (the first five typists tried from the public SKAID set, about
-five minutes of an English e-mail each), given where the presses are but not which keys
-they are, steps 3-5 name 75-90% of the keys (82% on average; 88% of the letters and
-spaces), and the text reads. From the audio alone it does much worse there: the default
-segmenter finds only 55-75% of the presses in those recordings (about 25% of characters
-right on the two tried), and with `segment2` one recording reached 63%. What holds it back on
-another keyboard is finding the presses, not naming them.
+On other keyboards it is the other way round. Five typists of the public SKAID set, each
+on their own keyboard, about five minutes of an English e-mail, audio only, with a detector
+trained without those five:
+
+| typist | keyboard | heuristic | detector | keys right (detector) |
+|---|---|---|---|---|
+| qt_1746895943943 | laptop | 25.4% | 86.3% | 86.8% |
+| qt_1746047498719 | desktop | 23.9% | 84.7% | 85.7% |
+| qt_1749408901065 | desktop | 32.9% | 75.8% | 80.5% |
+| qt_1750017190705 | desktop | 33.5% | 63.8% | 72.5% |
+| qt_1753283592735 | laptop | 33.2% | 62.1% | 71.5% |
+
+The percentages are characters right. The heuristic finds a third to three quarters of
+the presses there and the text is wrong (29.8% on average); with the detector the text
+reads (74.5%).
+The gain kept the detector on all five. Told where the presses are, the same decoder names
+75-90% of the keys on these recordings (82% on average), and with the detector it names
+79%, so on these keyboards little is now lost in finding the presses. Across the twelve
+recordings the kept text was the better of the two in ten; the other two are recordings
+where both are wrong.
+
+Every number is a single run with seed 0. The five typists are the ones the decoder was
+developed on, and the detector's features were chosen by cross-validation over all SKAID
+typists and by looking at this project's recordings. So the detector was never trained on
+a recording of the two tables, but its design was not blind to them.
+
+### Press detector trained on other keyboards
+
+`src/pressdet.py` decides which peaks are presses from what it learned on other keyboards.
+`scripts/train_press_detector.py` trains it on SKAID (Quattrone & Badr 2025, on Zenodo: 26
+typists, 25 of them usable, audio plus a log of every key press and release). The data set
+is not part of this repository, and the model it writes, `models/press_detector.joblib`,
+is a local file like the other models. Training takes 15-25 minutes.
+
+- **Candidates and target.** The candidates are the `segment2` peaks. One keystroke gives
+  several: the finger landing, the key bottoming out, the release about 100 ms later. The
+  target is one peak per keystroke, the loudest within 50 ms before to 25 ms after the
+  logged key-down. The log clock is matched to the audio first (unknown start, and a drift
+  of about 40 ppm), and auto-repeat events of a held key are dropped.
+- **Features: timing and level only.** Gaps to the neighbouring peaks, level against them,
+  and the loudness envelope from 100 ms before to 300 ms after. Each peak also gets the
+  same features averaged over the peaks that sound like it in the recording, and a second
+  pass sees the first-pass scores of the peaks around it.
+- **No spectrum.** On log-mel patches a classifier tells press from release on SKAID
+  typists it has not seen, laptops and desktops alike (AUC 0.97), and fails on this
+  project's recordings (0.6; trained here and tested there, 0.5-0.7). SKAID was recorded
+  with one application and stored as AAC, which may be what it learns there; that was not
+  checked. Timing and level carry over (0.81-0.87 each way).
+- **How good.** Presses found against the log, one to one: on typists held out, precision
+  0.94 and recall 0.90 per recording; on this project's seven recordings, never used for
+  training, precision 0.87-0.92 and recall 0.85-0.92. On the five SKAID recordings of
+  the table it reached precision 0.95-0.97 and recall 0.88-0.95. On this keyboard that is
+  below the heuristic, whose split is 0.95-0.99 precise on six of the seven recordings.
+- **Positions.** The presses it keeps are moved to the energy maximum within 25 ms before
+  their waveforms are compared. On the two recordings checked, a press left on its onset
+  peak has the same key as nearest neighbour 70-73% of the time, against 81-82% after the
+  move and 83-86% for the default segmenter's peaks. With the true presses left on their
+  onset peaks the decoder named 17-18% of the keys on two recordings; moved, 69% on one
+  and still 20% on the other.
 
 What it needs and what it does not do:
 
 - Several minutes of ordinary text in a language that has a list in `data/lexicon/`.
   Random strings, passwords and key drills give it nothing to hold on to.
 - Nearly every press found: a missed press or a stray peak spoils the word it falls in.
-  Step 2 is a heuristic and the weakest part; when it lets non-press peaks through, the
-  text is wrong while the printed likelihood gain can still look fair (0.2). A gain near 0
-  does mean nothing was found.
+  Step 2 is still the weakest part. A gain near 0 means nothing was found; a wrong split
+  has given a gain of 0.2 on a wrong text, so a fair gain is no proof.
+- "Other keyboards" here means five typists of one data set. Nothing was measured on a
+  keyboard recorded with a third setup.
 - Backspace, shift, digits and punctuation are not modelled.
-- It takes 3-13 minutes per recording on a laptop.
+- It takes 3-13 minutes per recording on a laptop, twice that with a detector, since the
+  recording is decoded both ways.
 
 
 ## Tests
@@ -357,6 +421,7 @@ src/
   decode.py      char-trigram LM + beam-search shallow fusion
   lexdecode.py   word lexicon + beam search with peak skipping / press insertion
   unsup.py       unsupervised decoding for an unknown keyboard (experimental)
+  pressdet.py    press detector trained on other keyboards, for unsup.py (experimental)
   predict.py     inference on a new .wav
   compare.py     real text vs audio-reconstructed text
   train.py / evaluate.py / prepare.py / cli.py

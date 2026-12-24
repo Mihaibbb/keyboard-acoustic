@@ -1,8 +1,9 @@
 """Unsupervised decoding: text from a recording of an unknown keyboard, with no labelled
-presses and no trained model. Experimental.
+presses and no model of that keyboard. Experimental.
 
-The only knowledge used is generic: word frequency lists (``data/lexicon``) and the fact
-that a key sounds like itself. The steps:
+The only knowledge used is generic: word frequency lists (``data/lexicon``), the fact
+that a key sounds like itself and, optionally, a press detector trained on other
+keyboards (``pressdet``). The steps:
 
 1. **Similarity.** Peaks are compared by the cross-correlation of their low-band
    waveforms (maximum over a few ms of lag). Unlike the log-mel features of the trained
@@ -11,7 +12,9 @@ that a key sounds like itself. The steps:
 2. **Presses.** Peaks are clustered on that similarity; a peak's neighbours are almost
    always of its own kind (press / release / noise). Clusters are ranked by how much
    louder their peaks are than the peaks around them in time, and the quiet tail is cut
-   where the word-length structure of the stream makes its largest jump.
+   where the word-length structure of the stream makes its largest jump. With a press
+   detector the recording is decoded a second time on the presses it finds, and the
+   decoding with the higher likelihood gain is kept (``decode_recording``).
 3. **Space.** An HMM that knows only the distribution of word lengths learns which
    clusters are the space bar.
 4. **Letters.** With the stream cut into words, EM over the lexicon learns
@@ -474,6 +477,7 @@ class UnsupResult:
                                     # A high value is no proof: non-press peaks let through
                                     # by split_presses have given 0.2 on a wrong text.
     notes: List[str] = field(default_factory=list)
+    press_finder: str = "heuristic"  # how the presses were found: "heuristic" or "detector"
 
 
 def keys_text(post: np.ndarray) -> str:
@@ -520,11 +524,25 @@ def decode_presses(sim: np.ndarray, word_models: Dict[str, WordModel], n_cluster
 def decode_recording(audio: np.ndarray, sr: int = C.SR,
                      lexicon_files: Optional[Sequence[Path]] = None,
                      n_clusters: int = 40, seed: int = 0, segmenter: Optional[Callable] = None,
+                     press_detector=None, press_finder: str = "auto",
                      log: Optional[Callable[[str], None]] = None) -> UnsupResult:
-    """Audio -> text with no labels and no trained model. See the module docstring.
+    """Audio -> text with no labels and no model of this keyboard. See the module docstring.
 
-    ``segmenter``: ``segment.segment_audio`` (default) or ``segment2.segment_audio``, which
-    finds more of the presses in fast typing at the price of more non-press peaks."""
+    The presses can be found in two ways:
+
+    * ``"heuristic"``: ``split_presses`` on the peaks of ``segmenter``
+      (``segment.segment_audio`` by default; ``segment2.segment_audio`` finds more of the
+      presses in fast typing at the price of more non-press peaks).
+    * ``"detector"``: ``press_detector``, a ``pressdet.PressDetector`` trained on other
+      keyboards, on the ``segment2`` peaks it was trained on.
+
+    Neither wins everywhere, so ``press_finder="auto"`` with a detector decodes both ways
+    and keeps the text the lexicon explains better (higher gain per key); that doubles
+    the running time. Without a detector, auto is the heuristic."""
+    if press_finder not in ("auto", "heuristic", "detector"):
+        raise ValueError(f"unknown press_finder {press_finder!r}")
+    if press_finder == "detector" and press_detector is None:
+        raise ValueError("press_finder='detector' needs a press detector")
     files = [Path(f) for f in (default_lexicon_files(C.LEXICON) if lexicon_files is None
                                else lexicon_files)]
     if not files:
@@ -533,29 +551,69 @@ def decode_recording(audio: np.ndarray, sr: int = C.SR,
     if len(files) > 1:
         word_models["mix"] = WordModel(read_word_probs(files))
     boot = word_models.get("mix") or next(iter(word_models.values()))
+    finders = (["heuristic"] if press_detector is None else ["heuristic", "detector"]) \
+        if press_finder == "auto" else [press_finder]
 
-    _, peaks, filtered = (segmenter or segment_audio)(audio, sr=sr)
-    if len(peaks) < 200:
-        raise ValueError(f"only {len(peaks)} peaks found; unsupervised decoding needs a few "
-                         "minutes of typing")
-    sim = xcorr_similarity(lowband_windows(filtered, peaks, sr))
-    is_press = split_presses(sim, filtered, peaks, boot.length_probs, seed=seed, sr=sr)
-    idx = np.flatnonzero(is_press)
-    if log:
-        log(f"  {len(peaks)} peaks, {len(idx)} taken as presses")
-    post, acoustic, gain, language = decode_presses(sim[np.ix_(idx, idx)], word_models,
-                                                    n_clusters=n_clusters, seed=seed, log=log)
-    lex_files = files if language == "mix" else [f for f in files if f.stem == language]
+    results: List[UnsupResult] = []
+    acoustics: List[np.ndarray] = []
+    failures: List[str] = []
+    for finder in finders:
+        if finder == "detector":
+            from . import segment2
+            from .pressdet import THRESHOLD, recentre
+            _, peaks, filtered = segment2.segment_audio(audio, sr=sr)
+        else:
+            _, peaks, filtered = (segmenter or segment_audio)(audio, sr=sr)
+        if len(peaks) < 200:
+            failures.append(f"only {len(peaks)} peaks found; unsupervised decoding needs a "
+                            "few minutes of typing")
+            continue
+        sim = xcorr_similarity(lowband_windows(filtered, peaks, sr))
+        if finder == "detector":
+            is_press = press_detector.probability(filtered, peaks, sim, sr) > THRESHOLD
+            # The decoder compares waveforms, and those line up on the energy maximum of
+            # the keystroke, not on its onset peak.
+            idx = np.flatnonzero(is_press)
+            moved, keep = recentre(filtered, peaks[idx])
+            is_press[idx[~keep]] = False
+            peaks = peaks.copy()
+            peaks[idx[keep]] = moved[keep]
+            idx = idx[keep]
+            press_sim = xcorr_similarity(lowband_windows(filtered, peaks[idx], sr))
+        else:
+            is_press = split_presses(sim, filtered, peaks, boot.length_probs, seed=seed, sr=sr)
+            idx = np.flatnonzero(is_press)
+            press_sim = sim[np.ix_(idx, idx)]
+        del sim
+        if log:
+            log(f"  [{finder}] {len(peaks)} peaks, {len(idx)} taken as presses")
+        if len(idx) < 100:
+            failures.append(f"the {finder} kept only {len(idx)} presses")
+            continue
+        post, acoustic, gain, language = decode_presses(press_sim, word_models,
+                                                        n_clusters=n_clusters, seed=seed, log=log)
+        results.append(UnsupResult(text="", raw_text=keys_text(post), peaks=peaks,
+                                   is_press=is_press, posteriors=post, language=language,
+                                   gain_per_key=float(gain), press_finder=finder))
+        acoustics.append(acoustic)
+    if not results:
+        raise ValueError("; ".join(failures))
+    pick = int(np.argmax([r.gain_per_key for r in results]))
+    best, acoustic = results[pick], acoustics[pick]
+    if len(results) > 1:
+        best.notes.append("presses found two ways, gain per key: " + ", ".join(
+            f"{r.press_finder} {r.gain_per_key:.3f}" for r in results)
+            + f"; kept the {best.press_finder}")
+    lex_files = files if best.language == "mix" else [f for f in files
+                                                      if f.stem == best.language]
     lexicon = Lexicon.from_files(lex_files)
     classes = list(LETTERS) + ["space"]
     keys: List[str] = []
     for s in range(0, len(acoustic), 300):
         chunk = acoustic[s:s + 300]
         keys += lexicon_decode(chunk, classes, lexicon, press_prob=np.full(len(chunk), 0.95))
-    text = "".join(" " if k == "space" else k for k in keys)
-    notes = []
-    if gain < 0.15:
-        notes.append("low likelihood gain: the text is probably wrong (recording too short, "
-                     "not ordinary text, or a language without a lexicon)")
-    return UnsupResult(text=text, raw_text=keys_text(post), peaks=peaks, is_press=is_press,
-                       posteriors=post, language=language, gain_per_key=float(gain), notes=notes)
+    best.text = "".join(" " if k == "space" else k for k in keys)
+    if best.gain_per_key < 0.15:
+        best.notes.append("low likelihood gain: the text is probably wrong (recording too "
+                          "short, not ordinary text, or a language without a lexicon)")
+    return best
