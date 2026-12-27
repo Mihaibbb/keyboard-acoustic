@@ -24,12 +24,16 @@ keyboards (``pressdet``). The steps:
    neighbours, and a segmental forward-backward (word, space, word, ...) turns them into
    new posteriors; spaces are inferred again at every round, so step 3's mistakes can be
    undone. The language is the lexicon whose refinement ends with the highest likelihood.
+6. **Edits.** Up to here a word must have one press per letter, so a missed press, a
+   stray peak or a corrected typo spoils its word. The decoding is polished with a model
+   that allows one such edit per word (``wordedit``), and the text is written from it:
+   presses that are no text left out, keys that had no press put back.
 
 What it needs: several minutes of ordinary text in a language that has a lexicon file,
-and nearly every press found (a missed press or a stray peak spoils its word). Short
-recordings, random strings and passwords give nothing to hold on to. Backspace, shift,
-digits and punctuation are not modelled (they come out as letters or are dropped by the
-final decoder). Measured accuracy is in the README.
+and most presses found. Short recordings, random strings and passwords give nothing to
+hold on to. Shift, digits and punctuation are not modelled: at best they are left out
+as presses that are no letter, and so is a backspace together with the letter it
+removes. Measured accuracy is in the README.
 """
 from __future__ import annotations
 
@@ -467,21 +471,25 @@ def split_presses(sim: np.ndarray, filtered: np.ndarray, peaks: np.ndarray,
 # ---- the whole chain --------------------------------------------------------
 @dataclass
 class UnsupResult:
-    text: str                       # decoded text (lexicon decoder over the final probabilities)
-    raw_text: str                   # most probable key per press, no decoder
+    text: str                       # the decoded text: ``wordedit.edited_text`` after polishing,
+                                    # the lexicon decoder over the final probabilities without it
+    raw_text: str                   # most probable key per press, nothing left out or put back
     peaks: np.ndarray               # sample position of every detected peak
     is_press: np.ndarray            # which peaks were taken as presses
-    posteriors: np.ndarray          # (n_presses, 27): a-z, space
+    posteriors: np.ndarray          # (n_presses, 27): a-z, space; after polishing (n_presses, 28),
+                                    # the last column being "no letter and no space"
     language: str                   # lexicon that explained the recording best
     gain_per_key: float             # log-likelihood gain per press. Near 0: nothing was found.
                                     # A high value is no proof: non-press peaks let through
                                     # by split_presses have given 0.2 on a wrong text.
     notes: List[str] = field(default_factory=list)
     press_finder: str = "heuristic"  # how the presses were found: "heuristic" or "detector"
+    exact_text: str = ""            # the text before polishing (what ``tolerant=False`` returns)
+    edits: Optional[object] = None  # ``wordedit.EditPosteriors`` of the polished decoding
 
 
 def keys_text(post: np.ndarray) -> str:
-    return "".join((LETTERS + " ")[i] for i in post.argmax(1))
+    return "".join((LETTERS + " ")[i] for i in post[:, :N_SYM].argmax(1))
 
 
 def decode_presses(sim: np.ndarray, word_models: Dict[str, WordModel], n_clusters: int = 40,
@@ -524,7 +532,7 @@ def decode_presses(sim: np.ndarray, word_models: Dict[str, WordModel], n_cluster
 def decode_recording(audio: np.ndarray, sr: int = C.SR,
                      lexicon_files: Optional[Sequence[Path]] = None,
                      n_clusters: int = 40, seed: int = 0, segmenter: Optional[Callable] = None,
-                     press_detector=None, press_finder: str = "auto",
+                     press_detector=None, press_finder: str = "auto", tolerant: bool = True,
                      log: Optional[Callable[[str], None]] = None) -> UnsupResult:
     """Audio -> text with no labels and no model of this keyboard. See the module docstring.
 
@@ -538,7 +546,12 @@ def decode_recording(audio: np.ndarray, sr: int = C.SR,
 
     Neither wins everywhere, so ``press_finder="auto"`` with a detector decodes both ways
     and keeps the text the lexicon explains better (higher gain per key); that doubles
-    the running time. Without a detector, auto is the heuristic."""
+    the running time. Without a detector, auto is the heuristic.
+
+    ``tolerant``: polish the decoding that was kept with ``wordedit`` (one missed press,
+    stray peak or corrected typo per word) and write the text from that. A detector, if
+    there is one, also tells it where such edits are likely, whichever way the presses
+    were found. ``gain_per_key`` stays the gain of the exact model either way."""
     if press_finder not in ("auto", "heuristic", "detector"):
         raise ValueError(f"unknown press_finder {press_finder!r}")
     if press_finder == "detector" and press_detector is None:
@@ -554,23 +567,32 @@ def decode_recording(audio: np.ndarray, sr: int = C.SR,
     finders = (["heuristic"] if press_detector is None else ["heuristic", "detector"]) \
         if press_finder == "auto" else [press_finder]
 
+    # The detector's candidate peaks and what it makes of them: the presses of the
+    # "detector" finder, and for the polishing the places where a press may be missing.
+    cand = cand_filtered = cand_prob = None
+    if press_detector is not None and ("detector" in finders or tolerant):
+        from . import segment2
+        _, cand, cand_filtered = segment2.segment_audio(audio, sr=sr)
+        if len(cand) >= 200:
+            cand_prob = press_detector.probability(
+                cand_filtered, cand, xcorr_similarity(lowband_windows(cand_filtered, cand, sr)), sr)
+
     results: List[UnsupResult] = []
-    acoustics: List[np.ndarray] = []
+    kept: List[dict] = []                      # per result: what the later steps need
     failures: List[str] = []
     for finder in finders:
         if finder == "detector":
-            from . import segment2
             from .pressdet import THRESHOLD, recentre
-            _, peaks, filtered = segment2.segment_audio(audio, sr=sr)
+            peaks, filtered = cand, cand_filtered
         else:
             _, peaks, filtered = (segmenter or segment_audio)(audio, sr=sr)
         if len(peaks) < 200:
             failures.append(f"only {len(peaks)} peaks found; unsupervised decoding needs a "
                             "few minutes of typing")
             continue
-        sim = xcorr_similarity(lowband_windows(filtered, peaks, sr))
         if finder == "detector":
-            is_press = press_detector.probability(filtered, peaks, sim, sr) > THRESHOLD
+            is_press = cand_prob > THRESHOLD
+            others = ~is_press                 # recentring only drops doubles of presses
             # The decoder compares waveforms, and those line up on the energy maximum of
             # the keystroke, not on its onset peak.
             idx = np.flatnonzero(is_press)
@@ -580,11 +602,14 @@ def decode_recording(audio: np.ndarray, sr: int = C.SR,
             peaks[idx[keep]] = moved[keep]
             idx = idx[keep]
             press_sim = xcorr_similarity(lowband_windows(filtered, peaks[idx], sr))
+            priors = (cand[others] / sr, cand_prob[others], cand_prob[idx])
         else:
+            sim = xcorr_similarity(lowband_windows(filtered, peaks, sr))
             is_press = split_presses(sim, filtered, peaks, boot.length_probs, seed=seed, sr=sr)
             idx = np.flatnonzero(is_press)
             press_sim = sim[np.ix_(idx, idx)]
-        del sim
+            del sim
+            priors = None if cand_prob is None else (cand / sr, cand_prob, None)
         if log:
             log(f"  [{finder}] {len(peaks)} peaks, {len(idx)} taken as presses")
         if len(idx) < 100:
@@ -595,11 +620,11 @@ def decode_recording(audio: np.ndarray, sr: int = C.SR,
         results.append(UnsupResult(text="", raw_text=keys_text(post), peaks=peaks,
                                    is_press=is_press, posteriors=post, language=language,
                                    gain_per_key=float(gain), press_finder=finder))
-        acoustics.append(acoustic)
+        kept.append(dict(acoustic=acoustic, sim=press_sim, times=peaks[idx] / sr, priors=priors))
     if not results:
         raise ValueError("; ".join(failures))
     pick = int(np.argmax([r.gain_per_key for r in results]))
-    best, acoustic = results[pick], acoustics[pick]
+    best, acoustic = results[pick], kept[pick]["acoustic"]
     if len(results) > 1:
         best.notes.append("presses found two ways, gain per key: " + ", ".join(
             f"{r.press_finder} {r.gain_per_key:.3f}" for r in results)
@@ -612,7 +637,20 @@ def decode_recording(audio: np.ndarray, sr: int = C.SR,
     for s in range(0, len(acoustic), 300):
         chunk = acoustic[s:s + 300]
         keys += lexicon_decode(chunk, classes, lexicon, press_prob=np.full(len(chunk), 0.95))
-    best.text = "".join(" " if k == "space" else k for k in keys)
+    best.text = best.exact_text = "".join(" " if k == "space" else k for k in keys)
+    if tolerant:
+        from . import wordedit
+        miss = junk_prior = None
+        if kept[pick]["priors"] is not None:
+            miss, junk_prior = wordedit.edit_priors(kept[pick]["times"], *kept[pick]["priors"])
+        edits, _ = wordedit.polish(kept[pick]["sim"], best.posteriors, word_models[best.language],
+                                   miss=miss, junk_prior=junk_prior, log=log)
+        best.edits, best.posteriors = edits, edits.post
+        best.raw_text = keys_text(edits.post)
+        best.text = wordedit.edited_text(edits)
+        best.notes.append(f"one edit per word allowed: {int(wordedit.left_out(edits).sum())} "
+                          f"presses left out of the text, {int(wordedit.put_back(edits).sum())} "
+                          "keys with no press put back")
     if best.gain_per_key < 0.15:
         best.notes.append("low likelihood gain: the text is probably wrong (recording too "
                           "short, not ordinary text, or a language without a lexicon)")

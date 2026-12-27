@@ -306,53 +306,71 @@ How it works:
 5. **Refinement.** Each peak takes the votes of its nearest neighbours, and a word-level
    forward-backward (spaces inferred again each round) corrects them. The language is the
    lexicon that explains the recording best.
+6. **Edits.** Up to here a word must have exactly one press per letter, so one press the
+   finder lost, one peak that is no letter or one corrected typo spoils its word. The
+   decoding that was kept is polished with a model that allows one such edit per word
+   (`src/wordedit.py`, below). The text is written from that: presses that are no text
+   are left out and keys that had no press are put back.
 
-Measured with the labels hidden (they only score the output), audio in, text out. First
-the keyboard this project was built on, with the heuristic:
+Measured with the labels hidden (they only score the output), audio in, text out.
+"Characters right" is 1 minus the edit distance to what was typed, per typed character,
+on lowercase letters and single spaces. "Exact words" is the text before step 6, "one
+edit" the text after it, and "keys right" is over the presses that were found and are
+letters or the space. First the keyboard this project was built on, with the heuristic:
 
-| recording | length | what was typed | characters right | keys right |
+| recording | length | what was typed | exact words | one edit | keys right |
+|---|---|---|---|---|---|
+| val_01 | 3 min | common English words | 72.6% | 84.7% | 90.3% |
+| session_09 | 5 min | Romanian sentences, names, some key drills | 53.7% | 62.6% | 74.5% |
+| session_08 | 5 min | Romanian pangrams and rare-letter words | 43.2% | 52.8% | 58.5% |
+| val_02 | 3 min | Romanian words, then English words | 33.0% | 49.8% | 59.3% |
+| session_07 | 6 min | pangrams and random letter groups | 21.8% | 24.4% | 30.6% |
+| session_06 | 5 min | fast Romanian sentences | 13.1% | 14.2% | 24.8% |
+| mix_01 | 1.5 min | too short | 16.7% | 23.2% | 9.0% |
+
+A text that is plain wrong still scores 20-25% of characters, because spaces and frequent
+letters line up by chance. So the first three rows work, val_02 is in between (some words
+come out right, most do not), and the last three do not work; step 6 improves a text that
+was found and does not find one. The trained path gets 91.0% on the three
+holdout recordings. With the detector the exact model does worse than with the heuristic
+on this keyboard: 54.0% on val_01, 32.8% on session_09, 17.5% on session_08. The gain
+keeps the heuristic on six of the seven recordings. On mix_01, where both texts are
+wrong, the two gains are close and which one is kept changes with the random seed (the
+row is the detector, kept with seed 0).
+
+On other keyboards it is the other way round. Ten typists of the public SKAID set, each on
+their own keyboard, about five minutes of an English e-mail, audio only, each decoded with
+a detector trained without them:
+
+| typist | keyboard | exact words | one edit | keys right |
 |---|---|---|---|---|
-| val_01 | 3 min | common English words | 72.6% | 78.3% |
-| session_09 | 5 min | Romanian sentences, names, some key drills | 55.2% | 63.1% |
-| session_08 | 5 min | Romanian pangrams and rare-letter words | 43.2% | 51.1% |
-| val_02 | 3 min | Romanian words, then English words | 33.2% | 37.0% |
-| session_07 | 6 min | pangrams and random letter groups | 21.9% | 27.9% |
-| session_06 | 5 min | fast Romanian sentences | 13.9% | 22.8% |
-| mix_01 | 1.5 min | too short | 24.0% | 5.9% |
+| qt_1746895943943 | laptop | 86.3% | 92.2% | 96.8% |
+| qt_1746047498719 | desktop | 84.7% | 90.1% | 96.0% |
+| qt_1749408901065 | desktop | 75.8% | 83.9% | 94.3% |
+| qt_1750017190705 | desktop | 63.8% | 72.5% | 90.5% |
+| qt_1753283592735 | laptop | 62.1% | 74.1% | 85.0% |
+| qt_1749917131651 | desktop | 71.1% | 79.2% | 94.5% |
+| qt_1752447148692 | desktop | 69.5% | 78.2% | 91.5% |
+| qt_1750017896391 | desktop | 68.8% | 76.8% | 93.7% |
+| qt_1753464926271 | laptop | 64.5% | 72.8% | 89.9% |
+| qt_1753476550135 | desktop | 54.9% | 61.0% | 81.8% |
 
-"Keys right" is over the presses it found. A text that is plain wrong still scores 20-25%
-of characters, because spaces and frequent letters line up by chance, so only the first
-three rows count as working. The trained path gets 91.0% on the three holdout recordings.
-The detector does worse than the heuristic on this keyboard: 54.0% on val_01, 32.8% on
-session_09, 17.5% on session_08. The gain keeps the heuristic on six of the seven
-recordings. On mix_01, where both texts are wrong, the two gains are close and which one
-is kept changes with the random seed.
+The first five are the typists the decoder was developed on: 74.5% of characters on
+average with exact words, 82.6% with one edit. The last five were drawn at random from the
+rest and decoded once, after everything was fixed: 65.8% and 73.6%. The gain kept the
+detector on all ten. With the heuristic the text of the first five is wrong (24-34% of
+characters, 29.8% on average): it finds a third to three quarters of the presses there.
+Before the edits, told where the presses are, the decoder named 82% of the keys of the
+first five and with the detector 79%, so on these keyboards little is lost in finding the
+presses. Across the first twelve recordings (seven here, five there) the kept text was the
+better of the two in ten; the other two are recordings where both are wrong.
 
-On other keyboards it is the other way round. Five typists of the public SKAID set, each
-on their own keyboard, about five minutes of an English e-mail, audio only, with a detector
-trained without those five:
-
-| typist | keyboard | heuristic | detector | keys right (detector) |
-|---|---|---|---|---|
-| qt_1746895943943 | laptop | 25.4% | 86.3% | 86.8% |
-| qt_1746047498719 | desktop | 23.9% | 84.7% | 85.7% |
-| qt_1749408901065 | desktop | 32.9% | 75.8% | 80.5% |
-| qt_1750017190705 | desktop | 33.5% | 63.8% | 72.5% |
-| qt_1753283592735 | laptop | 33.2% | 62.1% | 71.5% |
-
-The percentages are characters right. The heuristic finds a third to three quarters of
-the presses there and the text is wrong (29.8% on average); with the detector the text
-reads (74.5%).
-The gain kept the detector on all five. Told where the presses are, the same decoder names
-75-90% of the keys on these recordings (82% on average), and with the detector it names
-79%, so on these keyboards little is now lost in finding the presses. Across the twelve
-recordings the kept text was the better of the two in ten; the other two are recordings
-where both are wrong.
-
-Every number is a single run with seed 0. The five typists are the ones the decoder was
-developed on, and the detector's features were chosen by cross-validation over all SKAID
-typists and by looking at this project's recordings. So the detector was never trained on
-a recording of the two tables, but its design was not blind to them.
+Every number is a single run with seed 0. What was looked at while building: the
+detector's features were chosen by cross-validation over all SKAID typists and by looking
+at this project's recordings, and step 6 was developed on session_08, session_09,
+qt_1749408901065 and qt_1753283592735. So no detector was trained on a recording it is
+scored on, but only the last five typists are a test of the whole chain that nothing was
+chosen on, and they too were in the cross-validation that chose the detector's features.
 
 ### Press detector trained on other keyboards
 
@@ -388,18 +406,59 @@ is a local file like the other models. Training takes 15-25 minutes.
   onset peaks the decoder named 17-18% of the keys on two recordings; moved, 69% on one
   and still 20% on the other.
 
+### Words with one edit
+
+`src/wordedit.py` is step 6. The exact model of step 5 reads the presses as word, space,
+word, and a word of five letters must be five presses. On the four recordings this step
+was developed on, 7-11% of the typed keys have no press in the stream, 1-11% of its
+presses are no key at all, and another 1-8% are keys that are no letter, mostly backspace.
+Each of these spoils a word.
+
+- **The edits.** A word may be read with one letter that has no press, with one press
+  that is no letter, or with a wrong letter followed by the backspace that removes it,
+  and the space after a word may have no press. Two edits in one word and it is an
+  out-of-lexicon token, as before.
+- **A class for junk.** Next to the letters and the space, a press can be "no letter". A
+  press takes the votes of the presses that sound like it for that too, so releases let
+  through and the shift key are recognised by their sound once a few are found.
+- **Where an edit is likely.** With a detector, a press it was unsure of is more likely
+  junk, and a gap that holds a peak it rejected is more likely to hide a press. That
+  matches what happens: gaps whose best rejected peak got 0.35-0.5 hid a press 40-50% of
+  the time, gaps with none above 0.02 at most 3%. The heuristic's stream gets the same
+  hints. This was worth 0-5 points of keys right on top of the edits alone.
+- **Polishing, not searching.** Eight rounds of the tolerant model on the decoding the
+  exact model ended with. Started from the beginning instead, it found nothing the exact
+  model had not, and a round costs about three times as much.
+- **The text.** One key per press, the most probable one. A press is left out when "no
+  letter" is its most probable class or when it is probably a letter that a backspace
+  removed; a key with no press is written when it is more likely there than not. The
+  lexicon decoder that used to write the text scored 2-4 points lower than that when
+  tried as the last step, and is now only used with `--exact`.
+
+What it does not do. It improves a decoding and does not rescue one: where the exact
+model had the wrong text, the text stays wrong. On the development recordings it found a
+third of the presses that are no text in the detector's streams (55-82% of what it left
+out was indeed no text) and 6-17% in the heuristic's. Backspace is the hardest: with the
+first penalties tried it was found 1-18% of the time, because the exact rounds had
+already called it a space or a letter. A key it put back was really missing 82% of the
+time and was the right key 67% of the time. The penalties of the
+edits were chosen on those recordings; one unit stricter costs up to 3 points of
+characters there and half a unit looser changes at most one.
+
 What it needs and what it does not do:
 
 - Several minutes of ordinary text in a language that has a list in `data/lexicon/`.
   Random strings, passwords and key drills give it nothing to hold on to.
-- Nearly every press found: a missed press or a stray peak spoils the word it falls in.
-  Step 2 is still the weakest part. A gain near 0 means nothing was found; a wrong split
-  has given a gain of 0.2 on a wrong text, so a fair gain is no proof.
-- "Other keyboards" here means five typists of one data set. Nothing was measured on a
+- Most presses found. One accident per word is absorbed by step 6, but step 2 is still
+  the weakest part, and the recordings with a wrong text are the ones where it fails. A
+  gain near 0 means nothing was found; a wrong split has given a gain of 0.2 on a wrong
+  text, so a fair gain is no proof.
+- "Other keyboards" here means ten typists of one data set. Nothing was measured on a
   keyboard recorded with a third setup.
-- Backspace, shift, digits and punctuation are not modelled.
+- Shift, digits and punctuation are not modelled, and backspace only as "a wrong letter
+  and its backspace". Most of these presses still come out as letters or spaces.
 - It takes 3-13 minutes per recording on a laptop, twice that with a detector, since the
-  recording is decoded both ways.
+  recording is decoded both ways, and one to three minutes more for step 6.
 
 
 ## Tests
@@ -422,6 +481,7 @@ src/
   lexdecode.py   word lexicon + beam search with peak skipping / press insertion
   unsup.py       unsupervised decoding for an unknown keyboard (experimental)
   pressdet.py    press detector trained on other keyboards, for unsup.py (experimental)
+  wordedit.py    word matching that allows one edit, the last step of unsup.py (experimental)
   predict.py     inference on a new .wav
   compare.py     real text vs audio-reconstructed text
   train.py / evaluate.py / prepare.py / cli.py
@@ -439,7 +499,7 @@ specific to one keyboard/user.
 
 - The trained path adapts to a **single keyboard / user**. Accuracy collapses on a different
   keyboard without that keyboard's data. The unsupervised path (above) needs no such data but
-  is experimental and far less accurate.
+  is experimental, less accurate, and on some recordings finds nothing.
 - Needs roughly **~20 samples per key** for good accuracy. Rare keys with 1–3 samples are
   effectively never recognised.
 - Current alphabet covers **~30 classes** (a–z + space / backspace / enter / shift). **Digits

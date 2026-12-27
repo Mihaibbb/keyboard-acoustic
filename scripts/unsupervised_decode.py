@@ -2,8 +2,8 @@
 antrenat (src/unsup.py). Experimental.
 
 Are nevoie de câteva minute de text obișnuit, într-o limbă pentru care există o listă de
-frecvență în data/lexicon (vezi README, „Decodare cu lexicon”). Nu recunoaște backspace,
-shift, cifre sau punctuație. Durează câteva minute pe o înregistrare de 3-10 minute.
+frecvență în data/lexicon (vezi README, „Decodare cu lexicon”). Nu recunoaște shift,
+cifre sau punctuație. Durează câteva minute pe o înregistrare de 3-10 minute.
 
     python scripts/unsupervised_decode.py --audio data/holdout/val_01/audio.wav
     python scripts/unsupervised_decode.py --audio rec.wav --labels labels.csv   # și scor
@@ -14,8 +14,14 @@ că nu s-a găsit nicio structură și textul e, cel mai probabil, greșit.
 Dacă există models/press_detector.joblib (scripts/train_press_detector.py), apăsările
 sunt căutate în două feluri, cu euristica și cu detectorul antrenat pe alte tastaturi,
 și rămâne decodarea cu câștig mai mare; durează dublu. --presses alege un singur fel.
+
+La sfârșit decodarea e șlefuită cu potrivirea tolerantă (src/wordedit.py): un cuvânt
+poate avea o apăsare lipsă, un vârf care nu e literă sau o literă greșită ștearsă cu
+backspace. Textul scris lasă deoparte apăsările care nu sunt text și pune la loc tastele
+fără apăsare de care e destul de sigur. --exact sare peste pasul acesta.
 """
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -43,9 +49,17 @@ def build_parser():
                    help="cum se găsesc apăsările: euristica din unsup.split_presses, "
                         "detectorul, sau auto = ambele dacă există un detector, păstrând "
                         "decodarea cu câștig mai mare (durează dublu)")
+    p.add_argument("--exact", action="store_true",
+                   help="fără potrivirea tolerantă de la sfârșit: fiecare cuvânt trebuie să "
+                        "aibă exact câte o apăsare pe literă")
     p.add_argument("--seed", type=int, default=0,
                    help="implicit 0, sămânța cu care sunt măsurate cifrele din README")
     return p
+
+
+def _plain(text: str) -> str:
+    """Ce poate scrie decodarea: litere mici și câte un spațiu. Orice altceva e spațiu."""
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z]+", " ", text.lower())).strip()
 
 
 def _truth(labels_path: Path) -> str:
@@ -53,7 +67,7 @@ def _truth(labels_path: Path) -> str:
     from src.text import final_chars, read_events
     events = [(t, normalize_key(k)) for t, k in read_events(labels_path)]
     chars, _ = final_chars(events)
-    return "".join(" " if c in "\n\t" else c for _, c in chars).lower()
+    return _plain("".join(c for _, c in chars))
 
 
 def main(argv=None):
@@ -81,7 +95,7 @@ def main(argv=None):
         sys.exit(1)
 
     detector = None
-    if args.presses != "heuristic":
+    if args.presses != "heuristic" or not args.exact:      # șlefuirea îl folosește și ea
         det_path = Path(args.detector) if args.detector else C.MODELS / "press_detector.joblib"
         if det_path.exists():
             from src import pressdet
@@ -100,7 +114,8 @@ def main(argv=None):
     try:
         res = decode_recording(audio, lexicon_files=files, n_clusters=args.clusters,
                                seed=args.seed, press_detector=detector,
-                               press_finder=args.presses, log=print)
+                               press_finder=args.presses, tolerant=not args.exact,
+                               log=print)
     except (ValueError, C.ArtifactMismatchError) as e:
         print(f"Eroare: {e}", file=sys.stderr)
         sys.exit(1)
@@ -114,8 +129,11 @@ def main(argv=None):
     if args.labels:
         truth = _truth(Path(args.labels))
         if truth:
-            for name, text in (("decodat", res.text), ("fără decodor", res.raw_text)):
-                acc = 1.0 - edit_distance(truth, text) / len(truth)
+            texts = [("text", res.text), ("o tastă pe apăsare", res.raw_text)]
+            if not args.exact:
+                texts.append(("înainte de potrivirea tolerantă", res.exact_text))
+            for name, text in texts:
+                acc = 1.0 - edit_distance(truth, _plain(text)) / len(truth)
                 print(f"Caractere corecte ({name}): {acc:.1%}")
     return res
 
